@@ -1,4 +1,4 @@
-name: Update Mail Alignment Status
+name: Check Mail Alignment
 
 on:
   schedule:
@@ -7,10 +7,10 @@ on:
   push:
     branches: [main]
     paths:
-      - ".github/workflows/update-mail-alignment.yml" # Only run if workflow changes
+      - ".github/workflows/check-mail-alignment.yml" # Only run if workflow changes
 
 permissions:
-  contents: write # Commit README updates
+  contents: write # Commit README and status.json updates
   actions: write # Re-enable this workflow's schedule (inactivity keepalive)
 
 concurrency:
@@ -18,12 +18,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  update-readme:
+  check:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1 # Shallow clone for speed
 
@@ -163,7 +163,7 @@ jobs:
           echo "::notice::Mail alignment score: $SCORE/3"
 
           if [[ "$QUERY_ERROR" == "true" ]]; then
-            echo "::warning::One or more DNS queries failed; README will not be updated this run"
+            echo "::warning::One or more DNS queries failed; README and badge will not be updated this run"
           fi
 
           # Format timestamp
@@ -180,6 +180,18 @@ jobs:
 
           *Last changed: $TIMESTAMP • Score: $SCORE/3 (DKIM informational).*
           EOF
+
+          # Badge data for shields.io's endpoint badge, displayed on the profile README.
+          # Published here instead of committed to the profile repo; see docs/adr/0001.
+          case "$SCORE" in
+            3) BADGE_COLOR="brightgreen" ;;
+            2) BADGE_COLOR="yellow" ;;
+            *) BADGE_COLOR="red" ;;
+          esac
+          cat > status.json <<EOF
+          {"schemaVersion": 1, "label": "mail alignment", "message": "$SCORE/3 · p=$DMARC_POLICY", "color": "$BADGE_COLOR"}
+          EOF
+          sed -i 's/^[[:space:]]*//' status.json
 
           # Output for later steps
           echo "score=$SCORE" >> $GITHUB_OUTPUT
@@ -217,12 +229,18 @@ jobs:
           NEW_RECORDS=$(grep -E '^\s*\| (MX|SPF|DMARC|DKIM) \|' dns-status.md || true)
           CURRENT_RECORDS=$(awk '/<!-- DNS_STATUS_START -->/,/<!-- DNS_STATUS_END -->/' README.md | grep -E '^\s*\| (MX|SPF|DMARC|DKIM) \|' || true)
 
-          if [[ "$NEW_RECORDS" == "$CURRENT_RECORDS" ]]; then
+          # status.json has no timestamp, so git can tell whether the badge data changed
+          BADGE_CHANGED=false
+          if [[ -n "$(git status --porcelain -- status.json)" ]]; then
+            BADGE_CHANGED=true
+          fi
+
+          if [[ "$NEW_RECORDS" == "$CURRENT_RECORDS" && "$BADGE_CHANGED" == "false" ]]; then
             echo "has_changes=false" >> $GITHUB_OUTPUT
             echo "::notice::DNS records unchanged, skipping update"
           else
             echo "has_changes=true" >> $GITHUB_OUTPUT
-            echo "::notice::DNS record changes detected, updating README"
+            echo "::notice::DNS record changes detected, updating README and status.json"
             awk '
               /<!-- DNS_STATUS_START -->/ {print; system("cat dns-status.md"); f=1; next}
               /<!-- DNS_STATUS_END -->/ {f=0}
@@ -236,8 +254,8 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add README.md
-          git commit -m "📧 Update mail alignment status [skip ci]"
+          git add README.md status.json
+          git commit -m "Update mail alignment status [skip ci]"
 
       - name: Push changes
         if: steps.check_changes.outputs.has_changes == 'true'
@@ -263,7 +281,7 @@ jobs:
           echo "- DMARC Policy: \`${{ steps.dns.outputs.dmarc_policy }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- Score: ${{ steps.dns.outputs.score }}/3" >> $GITHUB_STEP_SUMMARY
           if [[ "${{ steps.dns.outputs.query_error }}" == "true" ]]; then
-            echo "- ⚠️ Resolver errors occurred; README update was skipped" >> $GITHUB_STEP_SUMMARY
+            echo "- ⚠️ Resolver errors occurred; README and badge update was skipped" >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Keep scheduled workflow enabled
@@ -274,4 +292,4 @@ jobs:
           # GitHub disables cron schedules after 60 days without repo activity,
           # and this workflow intentionally goes quiet when DNS is stable.
           # Re-enabling on every run resets that inactivity timer.
-          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/update-mail-alignment.yml/enable"
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/check-mail-alignment.yml/enable"
