@@ -26,8 +26,8 @@ The checks live in [`scripts/check_mail_auth.py`](scripts/check_mail_auth.py), w
 1. **Query.** Each record is looked up with a timeout and bounded retries. Only `NOERROR` and `NXDOMAIN` count as answers. A timeout, `SERVFAIL` or other resolver failure is recorded as an error, not as a missing record, and that includes DKIM lookups.
 2. **Score.** MX, SPF, and DMARC each count toward a score out of 3:
    - **MX** passes when there's a mail server; a null MX (`0 .`) fails.
-   - **SPF** passes with `-all`, `~all` or a `redirect=`. `?all` and `+all` fail, because they let anyone send, and so do two or more SPF records.
-   - **DMARC** passes only at `p=reject` covering all mail. `pct` below 100 or `p=quarantine`/`p=none` is a warning, and two or more records fail.
+   - **SPF** passes with `-all`, `~all` or a `redirect=`. `?all` and `+all` fail, because they let anyone send, and so do two or more SPF records. The check follows every `include:` and `redirect=` and counts DNS lookups. More than 10 fails, as receivers treat that as a permanent error, and so does an include loop or an include of a domain without an SPF record.
+   - **DMARC** passes only at `p=reject` covering all mail and all subdomains. `pct` below 100, `sp=quarantine`/`sp=none`, or `p=quarantine`/`p=none` is a warning, and two or more records fail.
    - **DKIM** is informational, because selectors can't be discovered from DNS alone.
 3. **Compare.** Only the record rows are compared with what's already published, so a new timestamp alone never causes a commit.
 4. **Publish.** When records change, the workflow updates the table above and `status.json`, which drives the badge. If any query failed, it publishes nothing that run.

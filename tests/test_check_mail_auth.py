@@ -15,6 +15,7 @@ GOOD = {
     ("example.com", "MX"): ["10 alt.mx.example.net.", "1 mx.example.net."],
     ("example.com", "TXT"): ["google-site-verification=abc", "v=spf1 include:_spf.example.net ~all"],
     ("_dmarc.example.com", "TXT"): ["v=DMARC1; p=reject; rua=mailto:r@example.com"],
+    ("_spf.example.net", "TXT"): ["v=spf1 ip4:192.0.2.0/24 ~all"],
     ("google._domainkey.example.com", "TXT"): ["v=DKIM1; k=rsa; p=MIIB"],
 }
 
@@ -79,6 +80,42 @@ class Spf(unittest.TestCase):
         self.assertEqual(self.spf("v=spf10 -all"), c.Row(c.FAIL, "Not configured"))
 
 
+class SpfLookups(unittest.TestCase):
+    def count(self, record, zone=None, fail=()):
+        txt = {(name, "TXT"): [rec] for name, rec in (zone or {}).items()}
+        return c.count_spf_lookups(record, resolver(txt, fail), frozenset({"example.com"}))
+
+    def test_ip_and_all_cost_nothing(self):
+        self.assertEqual(self.count("v=spf1 ip4:192.0.2.0/24 ip6:2001:db8::/32 -all"), 0)
+
+    def test_each_lookup_mechanism_costs_one(self):
+        self.assertEqual(self.count("v=spf1 a mx/24 a:mail.example.com ptr exists:%{i}.example.com ~all"), 5)
+
+    def test_includes_are_followed(self):
+        zone = {
+            "_spf.example.net": "v=spf1 include:a.example.net include:b.example.net ~all",
+            "a.example.net": "v=spf1 ip4:192.0.2.1 ~all",
+            "b.example.net": "v=spf1 mx a ~all",
+        }
+        # include _spf (1) + include a (1) + include b (1) + mx (1) + a (1)
+        self.assertEqual(self.count("v=spf1 include:_spf.example.net -all", zone), 5)
+
+    def test_redirect_counts_unless_all_is_present(self):
+        zone = {"_spf.example.net": "v=spf1 mx -all"}
+        self.assertEqual(self.count("v=spf1 redirect=_spf.example.net", zone), 2)
+        self.assertEqual(self.count("v=spf1 -all redirect=_spf.example.net", zone), 0)
+
+    def test_include_loop_and_broken_include(self):
+        with self.assertRaisesRegex(c.SpfError, "include loop"):
+            self.count("v=spf1 include:a.example.net -all", {"a.example.net": "v=spf1 include:a.example.net -all"})
+        with self.assertRaisesRegex(c.SpfError, "broken include: gone.example.net"):
+            self.count("v=spf1 include:gone.example.net -all")
+
+    def test_resolver_failure_propagates(self):
+        with self.assertRaises(c.QueryError):
+            self.count("v=spf1 include:a.example.net -all", fail={("a.example.net", "TXT")})
+
+
 class Dmarc(unittest.TestCase):
     def dmarc(self, *records):
         row, policy, _ = c.evaluate_dmarc(list(records))
@@ -100,6 +137,13 @@ class Dmarc(unittest.TestCase):
         self.assertEqual(self.dmarc("v=DMARC1; p=reject", "v=DMARC1; p=none"), (c.Row(c.FAIL, "multiple records"), "invalid"))
         self.assertEqual(self.dmarc(), (c.Row(c.FAIL, "Not configured"), "missing"))
 
+    def test_weaker_subdomain_policy_is_not_full_reject(self):
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=none"), (c.Row(c.WARN, "p=reject; sp=none"), "reject"))
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=quarantine; pct=50"),
+                         (c.Row(c.WARN, "p=reject; pct=50; sp=quarantine"), "reject"))
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=reject"), (c.Row(c.PASS, "p=reject"), "reject"))
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=bogus"), (c.Row(c.PASS, "p=reject"), "reject"))
+
 
 class Mx(unittest.TestCase):
     def test_lowest_preference_wins(self):
@@ -115,6 +159,19 @@ class Check(unittest.TestCase):
         self.assertEqual(result.score, 3)
         self.assertEqual(result.rows["DKIM"], c.Row(c.PASS, "google"))
         self.assertEqual(result.query_errors, [])
+
+    def test_too_many_spf_lookups_fails(self):
+        zone = dict(GOOD)
+        zone[("example.com", "TXT")] = ["v=spf1 " + " ".join(f"a:h{i}.example.com" for i in range(11)) + " -all"]
+        result = c.check(DOMAIN, ["google"], resolver(zone))
+        self.assertEqual(result.rows["SPF"], c.Row(c.FAIL, "11 lookups (max 10)"))
+        self.assertEqual(result.score, 2)
+
+    def test_spf_include_lookup_failure_is_a_query_error(self):
+        fail = {("_spf.example.net", "TXT")}
+        result = c.check(DOMAIN, ["google"], resolver(GOOD, fail))
+        self.assertEqual(result.rows["SPF"], c.Row(c.PASS, "~all"))
+        self.assertEqual(len(result.query_errors), 1)
 
     def test_dkim_lookup_failure_is_a_query_error(self):
         fail = {("default._domainkey.example.com", "TXT")}

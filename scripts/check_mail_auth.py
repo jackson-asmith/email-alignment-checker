@@ -133,8 +133,12 @@ def evaluate_mx(records: list[str]) -> Row:
 _SPF_ALL_RE = re.compile(r"^([-~?+]?)all$", re.IGNORECASE)
 
 
+def spf_records(txts: list[str]) -> list[str]:
+    return [t for t in txts if re.match(r"(?i)v=spf1(\s|$)", t)]
+
+
 def evaluate_spf(txts: list[str]) -> Row:
-    spf = [t for t in txts if re.match(r"(?i)v=spf1(\s|$)", t)]
+    spf = spf_records(txts)
     if not spf:
         return Row(FAIL, "Not configured")
     if len(spf) > 1:
@@ -154,6 +158,52 @@ def evaluate_spf(txts: list[str]) -> Row:
     return Row(WARN, "missing all")
 
 
+SPF_LOOKUP_LIMIT = 10
+_SPF_TERM_RE = re.compile(r"(?i)^[-~?+]?([a-z][a-z0-9_.-]*)([:=/]?)(.*)$")
+
+
+class SpfError(Exception):
+    """The SPF record can't be evaluated (an RFC 7208 permerror)."""
+
+
+def count_spf_lookups(record: str, resolve: Resolver, seen: frozenset[str] = frozenset()) -> int:
+    """Count the DNS lookups evaluating this record takes, following include: and redirect=.
+
+    RFC 7208 4.6.4 allows at most 10. include, a, mx, ptr, exists and redirect
+    each cost one; ip4, ip6 and all cost none. Raises SpfError for an include or
+    redirect loop, or one pointing at a domain without exactly one SPF record.
+    """
+    terms = record.split()[1:]
+    has_all = any(_SPF_ALL_RE.match(t) for t in terms)
+    count = 0
+    for term in terms:
+        m = _SPF_TERM_RE.match(term)
+        if not m:
+            continue
+        name, sep, arg = m.group(1).lower(), m.group(2), m.group(3)
+        if sep == "=":
+            # redirect= is ignored when the record has an all mechanism (RFC 7208 6.1).
+            if name == "redirect" and not has_all:
+                count += 1 + _nested_spf_lookups(arg, resolve, seen)
+        elif name == "include" and sep == ":":
+            count += 1 + _nested_spf_lookups(arg, resolve, seen)
+        elif name in ("a", "mx", "ptr", "exists"):
+            count += 1
+    return count
+
+
+def _nested_spf_lookups(domain: str, resolve: Resolver, seen: frozenset[str]) -> int:
+    domain = domain.strip().rstrip(".").lower()
+    if "%" in domain:
+        return 0  # macro: depends on the message being checked, so it can't be followed here
+    if domain in seen:
+        raise SpfError(f"include loop: {domain}")
+    records = spf_records(resolve(domain, "TXT"))
+    if len(records) != 1:
+        raise SpfError(f"broken include: {domain}")
+    return count_spf_lookups(records[0], resolve, seen | {domain})
+
+
 def parse_tags(record: str) -> dict[str, str]:
     tags = {}
     for part in record.split(";"):
@@ -164,7 +214,7 @@ def parse_tags(record: str) -> dict[str, str]:
 
 
 def evaluate_dmarc(txts: list[str]) -> tuple[Row, str, bool]:
-    """Return (row, policy, has_rua). Only p=reject at full coverage passes."""
+    """Return (row, policy, has_rua). Only p=reject for all mail and all subdomains passes."""
     dmarc = [t for t in txts if re.match(r"v=DMARC1\s*(;|$)", t)]
     if not dmarc:
         return Row(FAIL, "Not configured"), "missing", False
@@ -178,10 +228,21 @@ def evaluate_dmarc(txts: list[str]) -> tuple[Row, str, bool]:
     if policy not in ("reject", "quarantine", "none"):
         return Row(FAIL, "p=unknown"), "unknown", has_rua
 
+    if policy != "reject":
+        return Row(WARN, f"p={policy}"), policy, has_rua
+
+    # p=reject only passes if it covers all mail and subdomains get it too.
+    # sp= defaults to p=; an unknown sp= value falls back to p= as well.
+    weaker = []
     pct = tags.get("pct", "100")
-    if policy == "reject" and pct != "100":
-        return Row(WARN, f"p=reject; pct={pct}"), policy, has_rua
-    return Row(PASS if policy == "reject" else WARN, f"p={policy}"), policy, has_rua
+    if pct != "100":
+        weaker.append(f"pct={pct}")
+    sp = tags.get("sp", "").lower()
+    if sp in ("quarantine", "none"):
+        weaker.append(f"sp={sp}")
+    if weaker:
+        return Row(WARN, "; ".join(["p=reject", *weaker])), policy, has_rua
+    return Row(PASS, "p=reject"), policy, has_rua
 
 
 def is_dkim_record(txt: str) -> bool:
@@ -211,7 +272,19 @@ def check(domain: str, selectors: list[str], resolve: Resolver) -> Result:
             return []
 
     mx = evaluate_mx(lookup(domain, "MX"))
-    spf = evaluate_spf(lookup(domain, "TXT"))
+    apex_txts = lookup(domain, "TXT")
+    spf = evaluate_spf(apex_txts)
+    if spf.status != FAIL:
+        try:
+            lookups = count_spf_lookups(spf_records(apex_txts)[0], resolve, frozenset({domain}))
+        except SpfError as e:
+            spf = Row(FAIL, str(e))
+        except QueryError as e:
+            errors.append(str(e))
+        else:
+            notices.append(f"SPF uses {lookups}/{SPF_LOOKUP_LIMIT} DNS lookups")
+            if lookups > SPF_LOOKUP_LIMIT:
+                spf = Row(FAIL, f"{lookups} lookups (max {SPF_LOOKUP_LIMIT})")
     dmarc, policy, has_rua = evaluate_dmarc(lookup(f"_dmarc.{domain}", "TXT"))
     if dmarc.status != FAIL and not has_rua:
         notices.append("Consider adding DMARC aggregate reporting (rua=)")
