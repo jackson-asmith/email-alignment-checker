@@ -7,7 +7,8 @@ on:
   push:
     branches: [main]
     paths:
-      - ".github/workflows/check-mail-alignment.yml" # Only run if workflow changes
+      - ".github/workflows/check-mail-alignment.yml" # Only run if the check changes
+      - "scripts/**"
 
 permissions:
   contents: write # Commit README and status.json updates
@@ -27,192 +28,14 @@ jobs:
         with:
           fetch-depth: 1 # Shallow clone for speed
 
-      - name: Check Mail Alignment Records
+      - name: Check mail authentication records
         id: dns
-        run: |
-          set -euo pipefail  # Fail on errors, undefined vars, pipe failures
-
-          DOMAIN="jacksonasmith.com"
-          DIG="dig +short +time=5 +tries=3"
-          QUERY_ERROR=false  # resolver failure ≠ record absent; gates the README update
-
-          echo "::group::Checking MX records"
-          MX=""
-          if MX_RAW=$($DIG MX $DOMAIN); then
-            # +short output is not priority-ordered; sort so the primary MX is stable
-            MX=$(echo "$MX_RAW" | sort -n | head -1 | awk '{print $2}')
-          else
-            echo "::error::MX query failed (resolver error)"
-            QUERY_ERROR=true
-          fi
-
-          if [[ -n "$MX" ]]; then
-            MX_STATUS="✅"
-            echo "✓ MX record found: $MX"
-          else
-            MX_STATUS="❌"
-            echo "::warning::No MX record found"
-          fi
-          echo "::endgroup::"
-
-          echo "::group::Checking SPF record"
-          SPF=""
-          if TXT_RAW=$($DIG TXT $DOMAIN); then
-            SPF=$(echo "$TXT_RAW" | grep "v=spf1" || true)
-          else
-            echo "::error::TXT query failed (resolver error)"
-            QUERY_ERROR=true
-          fi
-
-          SPF_VALUE="Not configured"
-          if [[ -n "$SPF" ]]; then
-            SPF_STATUS="✅"
-            echo "✓ SPF record found"
-            if [[ "$SPF" =~ redirect= ]]; then
-              SPF_VALUE="redirect"
-            elif [[ "$SPF" =~ ([-~?+]?)all ]]; then
-              SPF_VALUE="${BASH_REMATCH[1]}all"
-            else
-              echo "::warning::SPF record missing all mechanism"
-              SPF_STATUS="⚠️"
-              SPF_VALUE="missing all"
-            fi
-          else
-            SPF_STATUS="❌"
-            echo "::warning::No SPF record found"
-          fi
-          echo "::endgroup::"
-
-          echo "::group::Checking DMARC policy"
-          DMARC=""
-          if DMARC_RAW=$($DIG TXT _dmarc.$DOMAIN); then
-            DMARC=$(echo "$DMARC_RAW" | grep "v=DMARC1" || true)
-          else
-            echo "::error::DMARC query failed (resolver error)"
-            QUERY_ERROR=true
-          fi
-
-          # Anchor p= to the start of a tag so sp=/np= (subdomain policy) never matches
-          re_policy='(^|;)[[:space:]]*p=(reject|quarantine|none)'
-
-          if [[ -n "$DMARC" ]]; then
-            echo "✓ DMARC record found"
-
-            DMARC_POLICY="unknown"
-            if [[ "$DMARC" =~ $re_policy ]]; then
-              DMARC_POLICY="${BASH_REMATCH[2]}"
-            fi
-
-            case "$DMARC_POLICY" in
-              reject)
-                DMARC_STATUS="✅"
-                echo "✓ DMARC policy: reject (strictest)"
-                ;;
-              quarantine)
-                DMARC_STATUS="⚠️"
-                echo "⚠ DMARC policy: quarantine (consider upgrading to reject)"
-                ;;
-              none)
-                DMARC_STATUS="⚠️"
-                echo "⚠ DMARC policy: none (monitoring only)"
-                ;;
-              *)
-                DMARC_STATUS="❌"
-                echo "::warning::DMARC policy not found in record"
-                ;;
-            esac
-
-            # Check for aggregate reporting
-            if [[ "$DMARC" =~ rua= ]]; then
-              echo "✓ DMARC aggregate reporting configured"
-            else
-              echo "::notice::Consider adding DMARC aggregate reporting (rua=)"
-            fi
-          else
-            DMARC_POLICY="none"
-            DMARC_STATUS="❌"
-            echo "::error::No DMARC record found"
-          fi
-          echo "::endgroup::"
-
-          # Check for DKIM (informational only, not scored)
-          echo "::group::Checking common DKIM selectors"
-          DKIM_SELECTOR=""
-          for selector in default google google2 k1 dkim mail; do
-            if $DIG TXT ${selector}._domainkey.$DOMAIN 2>/dev/null | grep -q "v=DKIM1"; then
-              echo "✓ DKIM selector found: $selector"
-              DKIM_SELECTOR=$selector
-              break
-            fi
-          done
-          if [[ -n "$DKIM_SELECTOR" ]]; then
-            DKIM_STATUS="✅"
-          else
-            DKIM_STATUS="➖"
-            echo "::notice::No common DKIM selectors found (this is informational only)"
-          fi
-          echo "::endgroup::"
-
-          # if/fi rather than `[[ ]] && ((...))`: a non-✅ status would otherwise
-          # return non-zero from the && list and trip set -e
-          SCORE=0
-          if [[ "$MX_STATUS" == "✅" ]]; then SCORE=$((SCORE+1)); fi
-          if [[ "$SPF_STATUS" == "✅" ]]; then SCORE=$((SCORE+1)); fi
-          if [[ "$DMARC_STATUS" == "✅" ]]; then SCORE=$((SCORE+1)); fi
-
-          echo "::notice::Mail alignment score: $SCORE/3"
-
-          if [[ "$QUERY_ERROR" == "true" ]]; then
-            echo "::warning::One or more DNS queries failed; README and badge will not be updated this run"
-          fi
-
-          # Format timestamp
-          TIMESTAMP=$(date -u '+%Y-%m-%d %H:%M UTC')
-
-          # Create mail alignment status table
-          cat > dns-status.md <<EOF
-          | Record | Status | Value |
-          |--------|--------|-------|
-          | MX | $MX_STATUS | \`${MX:-Not configured}\` |
-          | SPF | $SPF_STATUS | \`$SPF_VALUE\` |
-          | DMARC | $DMARC_STATUS | \`p=$DMARC_POLICY\` |
-          | DKIM | $DKIM_STATUS | \`${DKIM_SELECTOR:-not detected}\` |
-
-          *Last changed: $TIMESTAMP • Score: $SCORE/3 (DKIM informational).*
-          EOF
-
-          # Badge data for shields.io's endpoint badge, displayed on the profile README.
-          # Published here instead of committed to the profile repo; see docs/adr/0001.
-          case "$SCORE" in
-            3) BADGE_COLOR="brightgreen" ;;
-            2) BADGE_COLOR="yellow" ;;
-            *) BADGE_COLOR="red" ;;
-          esac
-          cat > status.json <<EOF
-          {"schemaVersion": 1, "label": "mail alignment", "message": "$SCORE/3 · p=$DMARC_POLICY", "color": "$BADGE_COLOR"}
-          EOF
-          sed -i 's/^[[:space:]]*//' status.json
-
-          # Output for later steps
-          echo "score=$SCORE" >> $GITHUB_OUTPUT
-          echo "dmarc_policy=$DMARC_POLICY" >> $GITHUB_OUTPUT
-          echo "query_error=$QUERY_ERROR" >> $GITHUB_OUTPUT
-
-      - name: Validate DNS status file
-        run: |
-          if [[ ! -f dns-status.md ]]; then
-            echo "::error::dns-status.md was not created"
-            exit 1
-          fi
-
-          if [[ ! -s dns-status.md ]]; then
-            echo "::error::dns-status.md is empty"
-            exit 1
-          fi
-
-          echo "✓ DNS status file validated"
-          echo "Contents:"
-          cat dns-status.md
+        env:
+          MAIL_DOMAIN: ${{ vars.MAIL_DOMAIN }}
+          DKIM_SELECTORS: ${{ vars.DKIM_SELECTORS }}
+        # Writes dns-status.md and status.json, and sets score, dmarc_policy,
+        # query_error and regressed. Resolver failures are errors, not missing records.
+        run: python3 scripts/check_mail_auth.py
 
       - name: Check if README needs update
         id: check_changes
@@ -276,7 +99,7 @@ jobs:
           fi
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Configuration Details" >> $GITHUB_STEP_SUMMARY
-          echo "- Domain: \`jacksonasmith.com\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Domain: \`${{ vars.MAIL_DOMAIN }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- Check frequency: Every 6 hours" >> $GITHUB_STEP_SUMMARY
           echo "- DMARC Policy: \`${{ steps.dns.outputs.dmarc_policy }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- Score: ${{ steps.dns.outputs.score }}/3" >> $GITHUB_STEP_SUMMARY
@@ -293,3 +116,11 @@ jobs:
           # and this workflow intentionally goes quiet when DNS is stable.
           # Re-enabling on every run resets that inactivity timer.
           gh api -X PUT "repos/${{ github.repository }}/actions/workflows/check-mail-alignment.yml/enable"
+
+      - name: Fail on score regression
+        # Runs last so the new status is still published. A failed run makes
+        # GitHub email the repository owner, so a drop doesn't go unnoticed.
+        if: steps.dns.outputs.regressed == 'true'
+        run: |
+          echo "::error::Mail alignment score dropped to ${{ steps.dns.outputs.score }}/3"
+          exit 1

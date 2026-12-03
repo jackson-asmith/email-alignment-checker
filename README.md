@@ -21,11 +21,34 @@ The design decisions, and the three iterations it took to make it quiet and hone
 
 ## How it works
 
-1. **Query.** Each record is looked up with a timeout and bounded retries. A resolver failure is recorded as an error, not as a missing record.
-2. **Score.** MX, SPF, and DMARC each count toward a score out of 3. DMARC only passes at `p=reject`. DKIM is informational, because selectors can't be discovered from DNS alone.
+The checks live in [`scripts/check_mail_auth.py`](scripts/check_mail_auth.py), which uses only Python's standard library and `dig`. The workflow runs it and handles publishing.
+
+1. **Query.** Each record is looked up with a timeout and bounded retries. Only `NOERROR` and `NXDOMAIN` count as answers. A timeout, `SERVFAIL` or other resolver failure is recorded as an error, not as a missing record, and that includes DKIM lookups.
+2. **Score.** MX, SPF, and DMARC each count toward a score out of 3:
+   - **MX** passes when there's a mail server; a null MX (`0 .`) fails.
+   - **SPF** passes with `-all`, `~all` or a `redirect=`. `?all` and `+all` fail, because they let anyone send, and so do two or more SPF records.
+   - **DMARC** passes only at `p=reject` covering all mail. `pct` below 100 or `p=quarantine`/`p=none` is a warning, and two or more records fail.
+   - **DKIM** is informational, because selectors can't be discovered from DNS alone.
 3. **Compare.** Only the record rows are compared with what's already published, so a new timestamp alone never causes a commit.
 4. **Publish.** When records change, the workflow updates the table above and `status.json`, which drives the badge. If any query failed, it publishes nothing that run.
-5. **Stay alive.** GitHub disables scheduled workflows after 60 days without repository activity. Because this one is designed to go quiet, each run re-enables its own schedule through the Actions API instead of making keepalive commits.
+5. **Fail loudly.** If the score drops below the published one, the run publishes the new status and then fails, so GitHub emails the repository owner.
+6. **Stay alive.** GitHub disables scheduled workflows after 60 days without repository activity. Because this one is designed to go quiet, each run re-enables its own schedule through the Actions API instead of making keepalive commits.
+
+## Use it for your own domain
+
+1. Fork this repository.
+2. In the fork, go to **Settings → Secrets and variables → Actions → Variables** and add `MAIL_DOMAIN` with your domain, for example `example.com`. Optionally add `DKIM_SELECTORS` as a comma-separated list. If it's not set, the defaults are `default, google, google2, k1, dkim, mail, selector1, selector2`.
+3. GitHub turns off scheduled workflows in new forks. Enable them in the **Actions** tab.
+4. Run **Check Mail Alignment** once from the Actions tab. The first run replaces the table and `status.json` with your domain's results. If your score is lower than the one it replaces, that first run reports a regression and fails; later runs compare against your own results.
+5. Point the badge URL below at your fork.
+
+To run the check locally:
+
+```bash
+python3 scripts/check_mail_auth.py --domain example.com --out-dir /tmp
+```
+
+Tests: `python3 -m unittest discover -s tests`.
 
 ## The badge
 
