@@ -232,14 +232,17 @@ def evaluate_dmarc(txts: list[str]) -> tuple[Row, str, bool]:
         return Row(WARN, f"p={policy}"), policy, has_rua
 
     # p=reject only passes if it covers all mail and subdomains get it too.
-    # sp= defaults to p=; an unknown sp= value falls back to p= as well.
+    # sp= (subdomains) defaults to p=, and np= (subdomains that don't exist,
+    # RFC 9091) defaults to sp=. So np= only needs reporting when it's set
+    # explicitly; a weak sp= is already reported. Unknown values fall back too.
     weaker = []
     pct = tags.get("pct", "100")
     if pct != "100":
         weaker.append(f"pct={pct}")
-    sp = tags.get("sp", "").lower()
-    if sp in ("quarantine", "none"):
-        weaker.append(f"sp={sp}")
+    for tag in ("sp", "np"):
+        value = tags.get(tag, "").lower()
+        if value in ("quarantine", "none"):
+            weaker.append(f"{tag}={value}")
     if weaker:
         return Row(WARN, "; ".join(["p=reject", *weaker])), policy, has_rua
     return Row(PASS, "p=reject"), policy, has_rua

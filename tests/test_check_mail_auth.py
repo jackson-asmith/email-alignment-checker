@@ -144,6 +144,13 @@ class Dmarc(unittest.TestCase):
         self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=reject"), (c.Row(c.PASS, "p=reject"), "reject"))
         self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=bogus"), (c.Row(c.PASS, "p=reject"), "reject"))
 
+    def test_weaker_nonexistent_subdomain_policy_is_not_full_reject(self):
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; np=none"), (c.Row(c.WARN, "p=reject; np=none"), "reject"))
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=none; np=quarantine"),
+                         (c.Row(c.WARN, "p=reject; sp=none; np=quarantine"), "reject"))
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; sp=none; np=reject"), (c.Row(c.WARN, "p=reject; sp=none"), "reject"))
+        self.assertEqual(self.dmarc("v=DMARC1; p=reject; np=reject"), (c.Row(c.PASS, "p=reject"), "reject"))
+
 
 class Mx(unittest.TestCase):
     def test_lowest_preference_wins(self):
