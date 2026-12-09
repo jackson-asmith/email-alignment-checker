@@ -4,7 +4,7 @@
 
 A scheduled GitHub Actions workflow that checks the mail authentication records for `jacksonasmith.com` (MX, SPF, DMARC, and common DKIM selectors) every six hours, and publishes the result only when something actually changes.
 
-The design decisions, and the three iterations it took to make it quiet and honest, are in the [case study](https://jacksonasmith.com/projects/email-alignment-checker/).
+The design decisions, and the four iterations it took to make it quiet and honest, are in the [case study](https://jacksonasmith.com/projects/email-alignment-checker/).
 
 ## Current status
 
